@@ -13,14 +13,20 @@ jobs:
           distribution: zulu
           java-version: '25'
 
-      - name: Download official Air IPA
+      - name: Download newest Air main build (not the old 5.1.0 release)
         env:
           GH_TOKEN: ${{ github.token }}
+          AIR: herbrine8403/Amethyst-iOS-MyRemastered
         run: |
-          gh release download -R herbrine8403/Amethyst-iOS-MyRemastered -p '*.ipa' -D dl
-          ls -l dl
+          ID=$(gh run list -R "$AIR" -w development.yml -b main -s success -L 1 --json databaseId -q '.[0].databaseId')
+          echo "Using Air build $ID"
+          gh run download "$ID" -R "$AIR" -D dl
+          find dl -type f -exec ls -l {} +
+          IPA=$(find dl -name '*.ipa' -printf '%s %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)
+          test -n "$IPA"
           mkdir app
-          unzip -q "$(ls dl/*.ipa | head -n 1)" -d app
+          unzip -q "$IPA" -d app
+          grep -a -A1 CFBundleShortVersionString app/Payload/*.app/Info.plist || true
 
       - name: Write the fix
         run: |
