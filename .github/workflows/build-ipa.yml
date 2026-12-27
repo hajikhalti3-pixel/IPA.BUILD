@@ -1,62 +1,128 @@
-name: Build NumberKeys IPA (unsigned, for sideloading)
-
-# No Apple secrets needed. Produces NumberKeys-unsigned.ipa that you
-# sign/install yourself with Sideloadly, AltStore, TrollStore, etc.
+name: Air 26.4.1 Fix
 
 on:
-  workflow_dispatch:
   push:
-    branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate Xcode project
-        run: xcodegen generate
-
-      - name: Build (no code signing)
-        run: |
-          xcodebuild \
-            -project NumberKeys.xcodeproj \
-            -scheme NumberKeys \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build
-
-      # Embeds the entitlements without a real signature (useful for TrollStore).
-      # Sideloadly/AltStore re-sign anyway, so a failure here is not fatal.
-      - name: Fake-sign with entitlements (optional)
-        continue-on-error: true
-        run: |
-          brew install ldid
-          APP="build/Build/Products/Release-iphoneos/NumberKeys.app"
-          ldid -SNumberKeysKeyboard/NumberKeysKeyboard.entitlements "$APP/PlugIns/NumberKeysKeyboard.appex/NumberKeysKeyboard"
-          ldid -SNumberKeys/NumberKeys.entitlements "$APP/NumberKeys"
-
-      - name: Package IPA
-        run: |
-          APP="build/Build/Products/Release-iphoneos/NumberKeys.app"
-          test -d "$APP/PlugIns/NumberKeysKeyboard.appex" || { echo "Keyboard extension missing from app"; exit 1; }
-          rm -rf Payload && mkdir Payload
-          cp -R "$APP" Payload/
-          zip -qry NumberKeys-unsigned.ipa Payload
-
-      - name: Upload IPA artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/setup-java@v4
         with:
-          name: NumberKeys-IPA
-          path: NumberKeys-unsigned.ipa
-          if-no-files-found: error
-          retention-days: 14
+          distribution: zulu
+          java-version: '25'
+
+      - name: Download official Air IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R herbrine8403/Amethyst-iOS-MyRemastered -p '*.ipa' -D dl
+          ls -l dl
+          mkdir app
+          unzip -q "$(ls dl/*.ipa | head -n 1)" -d app
+
+      - name: Write the fix
+        run: |
+          mkdir -p src
+          cat > src/MacFix.java <<'JAVA'
+          import java.io.*;
+          import java.lang.instrument.Instrumentation;
+
+          // Runs Air's original agent first, then adds our fix on new Java.
+          public class MacFix {
+              public static void premain(String args, Instrumentation inst) throws Exception {
+                  try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                          MacFix.class.getResourceAsStream("/macfix-original.txt")))) {
+                      Class<?> c = Class.forName(r.readLine());
+                      try {
+                          c.getMethod("premain", String.class, Instrumentation.class).invoke(null, args, inst);
+                      } catch (NoSuchMethodException e) {
+                          c.getMethod("premain", String.class).invoke(null, args);
+                      }
+                  }
+                  try {
+                      Class.forName("java.lang.classfile.ClassFile");
+                      Class.forName("MacFixTransformer")
+                           .getMethod("install", Instrumentation.class).invoke(null, inst);
+                  } catch (ClassNotFoundException oldJava) {
+                      // Old Minecraft/Java versions do not need the fix
+                  }
+              }
+          }
+          JAVA
+          cat > src/MacFixTransformer.java <<'JAVA'
+          import java.lang.classfile.*;
+          import java.lang.instrument.*;
+          import java.security.ProtectionDomain;
+
+          // Empties every void method in MacosUtil (Mac-only window code).
+          public class MacFixTransformer implements ClassFileTransformer {
+              public static void install(Instrumentation inst) {
+                  inst.addTransformer(new MacFixTransformer());
+              }
+
+              @Override
+              public byte[] transform(ClassLoader loader, String name, Class<?> cls,
+                                      ProtectionDomain domain, byte[] bytes) {
+                  if (!"com/mojang/blaze3d/platform/MacosUtil".equals(name)) return null;
+                  try {
+                      ClassFile cf = ClassFile.of();
+                      byte[] out = cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethods(
+                          m -> m.methodType().stringValue().endsWith(")V")
+                               && !m.methodName().stringValue().startsWith("<"),
+                          (builder, element) -> {
+                              if (element instanceof CodeModel) builder.withCode(code -> code.return_());
+                              else builder.with(element);
+                          }));
+                      System.out.println("[MacFix] MacosUtil patched");
+                      return out;
+                  } catch (Throwable t) {
+                      t.printStackTrace();
+                      return null;
+                  }
+              }
+          }
+          JAVA
+
+      - name: Compile and inject
+        run: |
+          mkdir classes
+          javac --release 8 -d classes src/MacFix.java
+          javac --release 24 -d classes src/MacFixTransformer.java
+          cat > inject.py <<'PY'
+          import glob, os, re, zipfile
+
+          found = 0
+          for jar in glob.glob('app/Payload/*.app/**/*.jar', recursive=True):
+              with zipfile.ZipFile(jar) as z:
+                  if 'META-INF/MANIFEST.MF' not in z.namelist():
+                      continue
+                  mf = z.read('META-INF/MANIFEST.MF').decode()
+                  mf = mf.replace('\r\n', '\n').replace('\n ', '')
+                  m = re.search(r'^Premain-Class: *(\S*PatchJNAAgent)\s*$', mf, re.M)
+                  if not m:
+                      continue
+                  entries = [(i, z.read(i)) for i in z.infolist()
+                             if i.filename != 'META-INF/MANIFEST.MF']
+              mf = mf[:m.start()] + 'Premain-Class: MacFix' + mf[m.end():]
+              with zipfile.ZipFile(jar, 'w', zipfile.ZIP_DEFLATED) as z:
+                  z.writestr('META-INF/MANIFEST.MF', mf.rstrip() + '\n\n')
+                  for info, data in entries:
+                      z.writestr(info, data)
+                  z.writestr('macfix-original.txt', m.group(1) + '\n')
+                  for c in glob.glob('classes/*.class'):
+                      z.write(c, os.path.basename(c))
+              print('Patched', jar)
+              found += 1
+
+          if not found:
+              raise SystemExit('PatchJNAAgent jar not found, nothing patched')
+          PY
+          python3 inject.py
+          (cd app && zip -qry ../Air-26.4-fix.ipa .)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Air-26.4-fix
+          path: Air-26.4-fix.ipa
