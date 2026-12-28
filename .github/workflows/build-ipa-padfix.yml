@@ -1,6 +1,9 @@
 name: Air Controller Fix
 
 on:
+  workflow_run:
+    workflows: ["Air 26.4.1 Fix"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -8,7 +11,8 @@ permissions:
 
 jobs:
   padfix:
-    runs-on: macos-latest
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: macos-15
     steps:
       - name: Get the newest Air-26.4-fix build from this repo
         env:
