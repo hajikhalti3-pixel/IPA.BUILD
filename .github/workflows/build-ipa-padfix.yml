@@ -95,6 +95,178 @@ jobs:
           APP=$(echo app/Payload/*.app)
           EXE=$(python3 -c "import plistlib,sys; print(plistlib.load(open(sys.argv[1],'rb'))['CFBundleExecutable'])" "$APP/Info.plist")
           python3 patch.py "$APP/$EXE"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      - name: Filter double key presses
+        run: |
+          mkdir -p src classes
+          cat > src/KeyFix.java <<'JAVA'
+          import java.io.*;
+          import java.lang.instrument.*;
+          import java.nio.charset.StandardCharsets;
+          import java.security.ProtectionDomain;
+          import java.util.jar.*;
+
+          // Starts the previous agent, then routes the game's SDL_PollEvent calls through MacFixKeys.
+          public class KeyFix implements ClassFileTransformer {
+              public static void premain(String args, Instrumentation inst) throws Exception {
+                  Class.forName("MacFix").getMethod("premain", String.class, Instrumentation.class).invoke(null, args, inst);
+                  try {
+                      File jar = File.createTempFile("macfixkeys", ".jar", new File(System.getProperty("user.dir")));
+                      jar.deleteOnExit();
+                      try (JarOutputStream out = new JarOutputStream(new FileOutputStream(jar));
+                           InputStream in = KeyFix.class.getResourceAsStream("/MacFixKeys.class")) {
+                          out.putNextEntry(new JarEntry("MacFixKeys.class"));
+                          byte[] buf = new byte[4096];
+                          for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                      }
+                      inst.appendToBootstrapClassLoaderSearch(new JarFile(jar));
+                      inst.addTransformer(new KeyFix());
+                  } catch (Throwable t) {
+                      t.printStackTrace();
+                  }
+              }
+
+              @Override
+              public byte[] transform(ClassLoader loader, String name, Class<?> cls, ProtectionDomain d, byte[] bytes) {
+                  if (name == null || name.startsWith("org/lwjgl/") || name.startsWith("java/")) return null;
+                  if (!new String(bytes, StandardCharsets.ISO_8859_1).contains("SDL_PollEvent")) return null;
+                  try {
+                      byte[] out = redirect(bytes);
+                      if (out != null) System.out.println("[KeyFix] hooked " + name);
+                      return out;
+                  } catch (Throwable t) {
+                      t.printStackTrace();
+                      return null;
+                  }
+              }
+
+              static byte[] redirect(byte[] b) throws IOException {
+                  int count = u2(b, 8);
+                  String[] utf = new String[count];
+                  int[] first = new int[count], second = new int[count], at = new int[count], tag = new int[count];
+                  int pos = 10;
+                  for (int i = 1; i < count; i++) {
+                      at[i] = pos;
+                      tag[i] = b[pos] & 255;
+                      int p = pos + 1;
+                      switch (tag[i]) {
+                          case 1: {
+                              int len = u2(b, p);
+                              utf[i] = new String(b, p + 2, len, StandardCharsets.UTF_8);
+                              pos = p + 2 + len;
+                              break;
+                          }
+                          case 7: case 8: case 16: case 19: case 20: first[i] = u2(b, p); pos = p + 2; break;
+                          case 15: pos = p + 3; break;
+                          case 3: case 4: pos = p + 4; break;
+                          case 9: case 10: case 11: case 12: case 17: case 18:
+                              first[i] = u2(b, p); second[i] = u2(b, p + 2); pos = p + 4; break;
+                          case 5: case 6: pos = p + 8; i++; break;
+                          default: throw new IOException("unknown constant " + tag[i]);
+                      }
+                  }
+                  byte[] out = b.clone();
+                  boolean found = false;
+                  for (int i = 1; i < count; i++) {
+                      if (tag[i] != 10) continue;
+                      int nt = second[i];
+                      if ("org/lwjgl/sdl/SDLEvents".equals(utf[first[first[i]]])
+                              && "SDL_PollEvent".equals(utf[first[nt]])
+                              && "(Lorg/lwjgl/sdl/SDL_Event;)Z".equals(utf[second[nt]])) {
+                          put(out, at[i] + 1, count + 1);  // class MacFixKeys
+                          put(out, at[i] + 3, count + 4);  // poll(Object)
+                          found = true;
+                      }
+                  }
+                  if (!found) return null;
+                  ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                  DataOutputStream o = new DataOutputStream(bytes);
+                  o.write(out, 0, 8);
+                  o.writeShort(count + 5);
+                  o.write(out, 10, pos - 10);
+                  o.writeByte(1); o.writeUTF("MacFixKeys");                  // count
+                  o.writeByte(7); o.writeShort(count);                       // count + 1
+                  o.writeByte(1); o.writeUTF("poll");                        // count + 2
+                  o.writeByte(1); o.writeUTF("(Ljava/lang/Object;)Z");       // count + 3
+                  o.writeByte(12); o.writeShort(count + 2); o.writeShort(count + 3); // count + 4
+                  o.write(out, pos, out.length - pos);
+                  return bytes.toByteArray();
+              }
+
+              private static int u2(byte[] b, int p) { return (b[p] & 255) << 8 | (b[p + 1] & 255); }
+              private static void put(byte[] b, int p, int v) { b[p] = (byte) (v >> 8); b[p + 1] = (byte) v; }
+          }
+          JAVA
+          cat > src/MacFixKeys.java <<'JAVA'
+          import java.lang.reflect.Method;
+          import java.util.HashMap;
+
+          // Drops a second "key down" of the same key that arrives within 50 ms.
+          public class MacFixKeys {
+              private static final HashMap<Integer, Long> LAST = new HashMap<>();
+              private static Method poll, address, getInt, getByte, putInt;
+
+              public static synchronized boolean poll(Object event) throws Throwable {
+                  if (poll == null) {
+                      ClassLoader cl = event.getClass().getClassLoader();
+                      Class<?> mem = Class.forName("org.lwjgl.system.MemoryUtil", true, cl);
+                      address = event.getClass().getMethod("address");
+                      getInt = mem.getMethod("memGetInt", long.class);
+                      getByte = mem.getMethod("memGetByte", long.class);
+                      putInt = mem.getMethod("memPutInt", long.class, int.class);
+                      poll = Class.forName("org.lwjgl.sdl.SDLEvents", true, cl).getMethod("SDL_PollEvent", event.getClass());
+                  }
+                  boolean got = (Boolean) poll.invoke(null, event);
+                  if (got) {
+                      long p = (Long) address.invoke(event);
+                      // 0x300 = SDL_EVENT_KEY_DOWN, offset 24 = scancode, offset 37 = repeat
+                      if ((Integer) getInt.invoke(null, p) == 0x300 && (Byte) getByte.invoke(null, p + 37) == 0) {
+                          int key = (Integer) getInt.invoke(null, p + 24);
+                          long now = System.nanoTime();
+                          Long before = LAST.get(key);
+                          if (before != null && now - before < 50_000_000L) {
+                              putInt.invoke(null, p, 0); // the game ignores event type 0
+                              System.out.println("[KeyFix] dropped double press, scancode " + key);
+                          } else {
+                              LAST.put(key, now);
+                          }
+                      }
+                  }
+                  return got;
+              }
+          }
+          JAVA
+          javac --release 8 -d classes -sourcepath src src/KeyFix.java src/MacFixKeys.java
+          cat > inject.py <<'PY'
+          import glob, os, zipfile
+
+          found = 0
+          for jar in glob.glob('app/Payload/*.app/**/*.jar', recursive=True):
+              with zipfile.ZipFile(jar) as z:
+                  if 'META-INF/MANIFEST.MF' not in z.namelist():
+                      continue
+                  mf = z.read('META-INF/MANIFEST.MF').decode().replace('\r\n', '\n')
+                  if 'Premain-Class: MacFix\n' not in mf:
+                      continue
+                  entries = [(i, z.read(i)) for i in z.infolist() if i.filename != 'META-INF/MANIFEST.MF']
+              with zipfile.ZipFile(jar, 'w', zipfile.ZIP_DEFLATED) as z:
+                  z.writestr('META-INF/MANIFEST.MF', mf.replace('Premain-Class: MacFix\n', 'Premain-Class: KeyFix\n'))
+                  for info, data in entries:
+                      z.writestr(info, data)
+                  for c in glob.glob('classes/*.class'):
+                      z.write(c, os.path.basename(c))
+              print('Patched', jar)
+              found += 1
+
+          if not found:
+              raise SystemExit('MacFix jar not found')
+          PY
+          python3 inject.py
           (cd app && zip -qry ../Air-26.4-padfix.ipa .)
 
       - uses: actions/upload-artifact@v4
